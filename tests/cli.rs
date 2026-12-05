@@ -38,12 +38,21 @@ fn retries_until_success_and_redirects_failed_stdout_to_stderr() {
 #[test]
 fn stops_after_max_times_and_propagates_exit_code() {
     let mut cmd = Command::cargo_bin("retry").unwrap();
-    cmd.args(["-d", "0", "-t", "2", "--", "sh", "-c", "echo fail-out; exit 42"])
-        .assert()
-        .code(42)
-        .stdout(predicate::str::is_empty())
-        .stderr(predicate::str::contains("fail-out\n"))
-        .stderr(predicate::str::contains("giving up."));
+    cmd.args([
+        "-d",
+        "0",
+        "-t",
+        "2",
+        "--",
+        "sh",
+        "-c",
+        "echo fail-out; exit 42",
+    ])
+    .assert()
+    .code(42)
+    .stdout(predicate::str::is_empty())
+    .stderr(predicate::str::contains("fail-out\n"))
+    .stderr(predicate::str::contains("giving up."));
 }
 
 #[test]
@@ -101,10 +110,20 @@ fn passes_child_flags_through_without_parsing_them() {
 #[test]
 fn quiet_suppresses_retry_messages_but_keeps_child_output() {
     let mut cmd = Command::cargo_bin("retry").unwrap();
-    cmd.args(["-d", "0", "-t", "2", "-q", "--", "sh", "-c", "echo child-msg; exit 1"])
-        .assert()
-        .code(1)
-        .stderr(predicate::eq("child-msg\nchild-msg\n"));
+    cmd.args([
+        "-d",
+        "0",
+        "-t",
+        "2",
+        "-q",
+        "--",
+        "sh",
+        "-c",
+        "echo child-msg; exit 1",
+    ])
+    .assert()
+    .code(1)
+    .stderr(predicate::eq("child-msg\nchild-msg\n"));
 }
 
 #[cfg(unix)]
