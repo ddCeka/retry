@@ -1,0 +1,111 @@
+.TH RETRY 1 "December 2026" "retry 0.1.0" "User Commands"
+.SH NAME
+retry \- repeat a command until a criterion is met, usually success
+.SH SYNOPSIS
+.B retry
+[\fIOPTIONS\fR]
+[\fB\-\-\fR]
+\fICOMMAND\fR [\fIARGS\fR...]
+.SH DESCRIPTION
+.B retry
+repeatedly executes \fICOMMAND\fR until its exit status satisfies the configured completion criteria (by default, exit code \fB0\fR) or the maximum number of attempts is reached.
+.PP
+Standard input is buffered incrementally on the first attempt and replayed identically across subsequent retries, allowing \fBretry\fR to be used safely inside shell pipelines.
+.PP
+Standard output from failed attempts is redirected to standard error so that standard output only receives data from the final successful run. Standard error from \fICOMMAND\fR is inherited and streamed directly.
+.PP
+Any flags appearing after \fICOMMAND\fR (or after \fB\-\-\fR) are passed directly to \fICOMMAND\fR without being parsed by \fBretry\fR.
+.SH OPTIONS
+.TP
+\fB\-d\fR, \fB\-\-delay\fR \fISECONDS\fR[,\fISECONDS\fR...]
+Comma-separated list of seconds to back off after each failed attempt. Once the end of the list is reached, the final value is repeated for all remaining retries. Defaults to \fB10\fR.
+.TP
+\fB\-j\fR, \fB\-\-jitter\fR \fISECONDS\fR
+Maximum seconds of random jitter (with nanosecond resolution) added to each backoff delay. Defaults to \fB0\fR.
+.TP
+\fB\-m\fR, \fB\-\-message\fR \fITEXT\fR
+Custom label displayed in backoff and failure messages instead of \fICOMMAND\fR. Incompatible with \fB\-\-quiet\fR.
+.TP
+\fB\-q\fR, \fB\-\-quiet\fR
+Suppress status, backoff, and give-up messages printed by \fBretry\fR. Output emitted by \fICOMMAND\fR itself is unaffected. Incompatible with \fB\-\-message\fR.
+.TP
+\fB\-t\fR, \fB\-\-times\fR \fICOUNT\fR
+Total number of times to attempt \fICOMMAND\fR. Use \fB\-1\fR to retry indefinitely. Defaults to \fB\-1\fR.
+.TP
+\fB\-u\fR, \fB\-\-until\fR \fICRITERIA\fR[,\fICRITERIA\fR...]
+Stop retrying when the command exit status matches any listed criterion. Incompatible with \fB\-\-while\fR. Defaults to \fBsuccess\fR.
+.TP
+\fB\-w\fR, \fB\-\-while\fR \fICRITERIA\fR[,\fICRITERIA\fR...]
+Continue retrying as long as the command exit status matches any listed criterion, stopping as soon as it does not. Incompatible with \fB\-\-until\fR.
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help information and exit.
+.TP
+\fB\-V\fR, \fB\-\-version\fR
+Print version information and exit.
+.SH CRITERIA SYNTAX
+Each comma-separated item passed to \fB\-\-until\fR or \fB\-\-while\fR may be:
+.TP
+\fBsuccess\fR, \fBtrue\fR
+Matches exit status \fB0\fR.
+.TP
+\fBfail\fR, \fBfalse\fR
+Matches any non-zero exit status.
+.TP
+\fICODE\fR
+Matches an exact integer exit status (for example, \fB0\fR or \fB75\fR).
+.TP
+\fISTART\-END\fR
+Matches any integer exit status within the inclusive range from \fISTART\fR through \fIEND\fR (for example, \fB2\-5\fR).
+.SH EXIT STATUS
+.TP
+\fICODE\fR
+When \fICOMMAND\fR satisfies the stopping condition or exhausts \fB\-\-times\fR, \fBretry\fR exits with the last exit status returned by \fICOMMAND\fR.
+.TP
+\fB1\fR
+Invalid CLI arguments, or \fBretry\fR failed to spawn or wait on \fICOMMAND\fR.
+.TP
+\fB71\fR
+Fallback system error (\fBEX_OSERR\fR) when \fICOMMAND\fR terminates without an exit status or Unix signal.
+.TP
+\fB128 + \fISIGNAL\fR
+On Unix systems, returned when \fICOMMAND\fR is terminated by a signal (for example, \fB130\fR for \fBSIGINT\fR or \fB143\fR for \fBSIGTERM\fR).
+.SH SIGNALS
+On Unix platforms, \fBSIGINT\fR and \fBSIGTERM\fR received by \fBretry\fR are forwarded directly to the active child process. Any in-progress backoff sleep is aborted immediately and \fBretry\fR exits without starting further attempts.
+.SH EXAMPLES
+Retry a command every 10 seconds until it succeeds:
+.PP
+.RS
+.nf
+retry curl -fsS https://example.com/health
+.fi
+.RE
+.PP
+Use exponential backoff with jitter and a maximum of 5 attempts:
+.PP
+.RS
+.nf
+retry -t 5 -d 1,2,4,8 -j 2 -- ./deploy.sh
+.fi
+.RE
+.PP
+Retry only on transient exit codes (e.g., 75 for EX_TEMPFAIL or 111):
+.PP
+.RS
+.nf
+retry -w 75,111 -d 5 sendmail -q
+.fi
+.RE
+.PP
+Replay piped standard input across retries:
+.PP
+.RS
+.nf
+cat payload.json | retry -t 3 -d 2 curl -f -X POST -d @- https://api.example.com/events
+.fi
+.RE
+.SH SEE ALSO
+.BR timeout (1),
+.BR xargs (1)
+.SH AUTHORS
+Rust port of \fBretry\fR by Reva Floyd (ddCeka), originally created by Graham Leggett (minfrin).
