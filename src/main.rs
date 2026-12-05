@@ -1,6 +1,8 @@
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser};
 use rand::Rng;
+use std::env;
 use std::io::{self, Read, Write};
+use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -25,8 +27,7 @@ struct Cli {
         short = 'd',
         long = "delay",
         default_value = "10",
-        value_delimiter = ',',
-        value_parser = clap::value_parser!(u64)
+        value_delimiter = ','
     )]
     delay: Vec<u64>,
 
@@ -42,21 +43,10 @@ struct Cli {
     #[arg(short = 't', long = "times", default_value_t = -1, allow_hyphen_values = true)]
     times: i64,
 
-    #[arg(
-        short = 'u',
-        long = "until",
-        conflicts_with = "while_criteria",
-        value_delimiter = ',',
-        value_parser = parse_criterion
-    )]
+    #[arg(short = 'u', long = "until", conflicts_with = "while_criteria", value_delimiter = ',', value_parser = parse_criterion)]
     until: Option<Vec<Criterion>>,
 
-    #[arg(
-        short = 'w',
-        long = "while",
-        value_delimiter = ',',
-        value_parser = parse_criterion
-    )]
+    #[arg(short = 'w', long = "while", value_delimiter = ',', value_parser = parse_criterion)]
     while_criteria: Option<Vec<Criterion>>,
 
     #[arg(required = true)]
@@ -107,6 +97,17 @@ fn parse_criterion(part: &str) -> Result<Criterion, String> {
     }
 }
 
+fn invoked_bin_name() -> String {
+    env::args()
+        .next()
+        .as_deref()
+        .and_then(|arg0| Path::new(arg0).file_name())
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("retry")
+        .to_string()
+}
+
 /// Spawns a signal listener that forwards SIGINT/SIGTERM to any active child PID
 /// and flags `terminated` so backoff sleeps can abort immediately.
 fn setup_signal_forwarding(active_pid: Arc<AtomicU32>, terminated: Arc<AtomicBool>) {
@@ -133,13 +134,13 @@ fn setup_signal_forwarding(active_pid: Arc<AtomicU32>, terminated: Arc<AtomicBoo
 }
 
 enum StdinMsg {
-    Chunk(Vec<u8>),
+    Data(Vec<u8>),
     Eof,
     Err(io::Error),
 }
 
-/// Reads parent stdin in a detached thread so an idle or open stdin never blocks attempt
-/// completion when a child exits without consuming input.
+/// Reads parent stdin on a detached thread so an open/idle stdin pipe never blocks
+/// attempt completion when a child exits without reading stdin.
 fn spawn_stdin_reader() -> Receiver<StdinMsg> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
@@ -152,7 +153,7 @@ fn spawn_stdin_reader() -> Receiver<StdinMsg> {
                     break;
                 }
                 Ok(n) => {
-                    if tx.send(StdinMsg::Chunk(buf[..n].to_vec())).is_err() {
+                    if tx.send(StdinMsg::Data(buf[..n].to_vec())).is_err() {
                         break;
                     }
                 }
@@ -167,10 +168,12 @@ fn spawn_stdin_reader() -> Receiver<StdinMsg> {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let bin_name = invoked_bin_name();
+    let matches = Cli::command().bin_name(&bin_name).get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
 
     if cli.times < -1 {
-        eprintln!("retry: Times must be bigger or equal to -1.");
+        eprintln!("{bin_name}: Times must be bigger or equal to -1.");
         return ExitCode::FAILURE;
     }
 
@@ -210,7 +213,7 @@ fn main() -> ExitCode {
         {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("retry: Could not execute '{cmd_name}', giving up: {e}");
+                eprintln!("{bin_name}: Could not execute '{cmd_name}', giving up: {e}");
                 return ExitCode::FAILURE;
             }
         };
@@ -219,11 +222,12 @@ fn main() -> ExitCode {
 
         let mut child_stdin = child.stdin.take().expect("Failed to open child stdin");
         let mut child_stdout = child.stdout.take().expect("Failed to open child stdout");
-        let child_done = Arc::new(AtomicBool::new(false));
-        let child_done_writer = Arc::clone(&child_done);
+        let child_exited = AtomicBool::new(false);
 
         // Concurrent read/write avoids OS pipe buffer deadlocks when child emits stdout while consuming stdin.
-        let (stdin_result, returned_state) = thread::scope(|s| {
+        let (stdin_result, returned_rx, returned_buf, returned_eof) = thread::scope(|s| {
+            let child_exited_ref = &child_exited;
+            let rx_for_attempt = stdin_rx;
             let writer_handle = s.spawn(
                 move || -> (io::Result<()>, Receiver<StdinMsg>, Vec<u8>, bool) {
                     if !captured_stdin.is_empty()
@@ -231,60 +235,66 @@ fn main() -> ExitCode {
                     {
                         // Child exited early without reading all stdin; not a fatal I/O failure.
                         if e.kind() != io::ErrorKind::BrokenPipe {
-                            return (Err(e), stdin_rx, captured_stdin, stdin_eof);
+                            return (Err(e), rx_for_attempt, captured_stdin, stdin_eof);
                         }
-                        return (Ok(()), stdin_rx, captured_stdin, stdin_eof);
+                        return (Ok(()), rx_for_attempt, captured_stdin, stdin_eof);
                     }
 
                     while !stdin_eof {
-                        match stdin_rx.recv_timeout(Duration::from_millis(25)) {
-                            Ok(StdinMsg::Chunk(chunk)) => {
+                        match rx_for_attempt.recv_timeout(Duration::from_millis(20)) {
+                            Ok(StdinMsg::Data(chunk)) => {
                                 captured_stdin.extend_from_slice(&chunk);
                                 if let Err(e) = child_stdin.write_all(&chunk) {
                                     if e.kind() == io::ErrorKind::BrokenPipe {
                                         break;
                                     }
-                                    return (Err(e), stdin_rx, captured_stdin, stdin_eof);
+                                    return (Err(e), rx_for_attempt, captured_stdin, stdin_eof);
                                 }
                             }
-                            Ok(StdinMsg::Eof) | Err(RecvTimeoutError::Disconnected) => {
+                            Ok(StdinMsg::Eof) => {
                                 stdin_eof = true;
                                 break;
                             }
                             Ok(StdinMsg::Err(e)) => {
-                                return (Err(e), stdin_rx, captured_stdin, stdin_eof);
+                                return (Err(e), rx_for_attempt, captured_stdin, stdin_eof);
                             }
                             Err(RecvTimeoutError::Timeout) => {
-                                if child_done_writer.load(Ordering::SeqCst) {
+                                if child_exited_ref.load(Ordering::Acquire) {
                                     break;
                                 }
+                            }
+                            Err(RecvTimeoutError::Disconnected) => {
+                                stdin_eof = true;
+                                break;
                             }
                         }
                     }
                     drop(child_stdin);
-                    (Ok(()), stdin_rx, captured_stdin, stdin_eof)
+                    (Ok(()), rx_for_attempt, captured_stdin, stdin_eof)
                 },
             );
 
             let mut captured_stdout = Vec::new();
             let read_res = child_stdout.read_to_end(&mut captured_stdout);
-            child_done.store(true, Ordering::SeqCst);
-            let (write_res, rx, buf, eof) = writer_handle.join().unwrap();
+            child_exited.store(true, Ordering::Release);
+            let (write_res, rx_back, buf_back, eof_back) = writer_handle.join().unwrap();
 
             (
                 read_res.and(write_res).map(|_| captured_stdout),
-                (rx, buf, eof),
+                rx_back,
+                buf_back,
+                eof_back,
             )
         });
 
-        stdin_rx = returned_state.0;
-        captured_stdin = returned_state.1;
-        stdin_eof = returned_state.2;
+        stdin_rx = returned_rx;
+        captured_stdin = returned_buf;
+        stdin_eof = returned_eof;
 
         let captured_stdout = match stdin_result {
             Ok(out) => out,
             Err(e) => {
-                eprintln!("retry: I/O error during command execution: {e}");
+                eprintln!("{bin_name}: I/O error during command execution: {e}");
                 let _ = child.wait();
                 active_pid.store(0, Ordering::SeqCst);
                 return ExitCode::FAILURE;
@@ -299,7 +309,7 @@ fn main() -> ExitCode {
             }
             Err(e) => {
                 active_pid.store(0, Ordering::SeqCst);
-                eprintln!("retry: wait failed for '{cmd_name}', giving up: {e}");
+                eprintln!("{bin_name}: wait failed for '{cmd_name}', giving up: {e}");
                 return ExitCode::FAILURE;
             }
         };
@@ -330,7 +340,7 @@ fn main() -> ExitCode {
 
             if remaining_times == 1 {
                 if !cli.quiet {
-                    eprintln!("retry: {display_msg} returned {code}, giving up.");
+                    eprintln!("{bin_name}: {display_msg} returned {code}, giving up.");
                 }
                 return ExitCode::from(code as u8);
             }
@@ -352,7 +362,7 @@ fn main() -> ExitCode {
                 if !cli.quiet {
                     let secs = sleep_dur.as_secs();
                     eprintln!(
-                        "retry: {display_msg} returned {code}, backing off for {secs} second{} and trying again...",
+                        "{bin_name}: {display_msg} returned {code}, backing off for {secs} second{} and trying again...",
                         if secs != 1 { "s" } else { "" }
                     );
                 }
@@ -360,7 +370,7 @@ fn main() -> ExitCode {
                     return ExitCode::from(130);
                 }
             } else if !cli.quiet {
-                eprintln!("retry: {display_msg} returned {code}, trying again...");
+                eprintln!("{bin_name}: {display_msg} returned {code}, trying again...");
             }
 
             if remaining_times > 0 {
