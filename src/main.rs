@@ -2,6 +2,8 @@ use clap::Parser;
 use rand::Rng;
 use std::io::{self, Read, Write};
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -105,6 +107,31 @@ fn parse_criteria(s: &str) -> Result<Vec<Criterion>, String> {
     Ok(list)
 }
 
+/// Spawns a signal listener that forwards SIGINT/SIGTERM to any active child PID
+/// and flags `terminated` so backoff sleeps can abort immediately.
+fn setup_signal_forwarding(active_pid: Arc<AtomicU32>, terminated: Arc<AtomicBool>) {
+    #[cfg(unix)]
+    {
+        use signal_hook::consts::{SIGINT, SIGTERM};
+        use signal_hook::iterator::Signals;
+
+        if let Ok(mut signals) = Signals::new([SIGINT, SIGTERM]) {
+            thread::spawn(move || {
+                for sig in signals.forever() {
+                    terminated.store(true, Ordering::SeqCst);
+                    let pid = active_pid.load(Ordering::SeqCst);
+                    if pid != 0 {
+                        // SAFETY: `pid` is a live child process ID not yet reaped by `wait()`.
+                        unsafe {
+                            libc::kill(pid as libc::pid_t, sig);
+                        }
+                    }
+                }
+            });
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
@@ -112,6 +139,10 @@ fn main() -> ExitCode {
         eprintln!("retry: Times must be bigger or equal to -1.");
         return ExitCode::FAILURE;
     }
+
+    let active_pid = Arc::new(AtomicU32::new(0));
+    let terminated = Arc::new(AtomicBool::new(false));
+    setup_signal_forwarding(Arc::clone(&active_pid), Arc::clone(&terminated));
 
     let until = if cli.until.is_none() && cli.while_criteria.is_none() {
         Some(vec![Criterion::Success])
@@ -132,6 +163,10 @@ fn main() -> ExitCode {
     let mut delay_idx = 0;
 
     while remaining_times != 0 {
+        if terminated.load(Ordering::SeqCst) {
+            return ExitCode::from(130);
+        }
+
         let mut child = match Command::new(cmd_name)
             .args(cmd_args)
             .stdin(Stdio::piped())
@@ -145,6 +180,8 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+
+        active_pid.store(child.id(), Ordering::SeqCst);
 
         let mut child_stdin = child.stdin.take().expect("Failed to open child stdin");
         let mut child_stdout = child.stdout.take().expect("Failed to open child stdout");
@@ -195,13 +232,19 @@ fn main() -> ExitCode {
             Err(e) => {
                 eprintln!("retry: I/O error during command execution: {e}");
                 let _ = child.wait();
+                active_pid.store(0, Ordering::SeqCst);
                 return ExitCode::FAILURE;
             }
         };
 
         let status = match child.wait() {
-            Ok(s) => s,
+            Ok(s) => {
+                // Clear PID immediately after reaping so a late signal never targets a recycled PID.
+                active_pid.store(0, Ordering::SeqCst);
+                s
+            }
             Err(e) => {
+                active_pid.store(0, Ordering::SeqCst);
                 eprintln!("retry: wait failed for '{cmd_name}', giving up: {e}");
                 return ExitCode::FAILURE;
             }
@@ -225,6 +268,11 @@ fn main() -> ExitCode {
             // Failed attempt output goes to stderr so stdout only ever receives the final successful run.
             let _ = io::stderr().write_all(&captured_stdout);
             let _ = io::stderr().flush();
+
+            // Abort retries if the child exited with a regular status after receiving our forwarded signal.
+            if terminated.load(Ordering::SeqCst) {
+                return ExitCode::from(code as u8);
+            }
 
             if remaining_times == 1 {
                 if !cli.quiet {
@@ -254,7 +302,9 @@ fn main() -> ExitCode {
                         if secs != 1 { "s" } else { "" }
                     );
                 }
-                sleep_exact(sleep_dur);
+                if !sleep_interruptible(sleep_dur, &terminated) {
+                    return ExitCode::from(130);
+                }
             } else if !cli.quiet {
                 eprintln!("retry: {display_msg} returned {code}, trying again...");
             }
@@ -276,10 +326,14 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Loops until the full duration elapses because `thread::sleep` can wake up early on signals.
-fn sleep_exact(dur: Duration) {
+/// Polls in short slices so a termination signal interrupts long backoffs immediately.
+fn sleep_interruptible(dur: Duration, terminated: &AtomicBool) -> bool {
     let start = Instant::now();
     while let Some(rem) = dur.checked_sub(start.elapsed()) {
-        thread::sleep(rem);
+        if terminated.load(Ordering::SeqCst) {
+            return false;
+        }
+        thread::sleep(rem.min(Duration::from_millis(50)));
     }
+    !terminated.load(Ordering::SeqCst)
 }
