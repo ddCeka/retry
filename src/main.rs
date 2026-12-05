@@ -4,6 +4,7 @@ use std::io::{self, Read, Write};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,7 +21,13 @@ use std::os::unix::process::ExitStatusExt;
     allow_hyphen_values = true
 )]
 struct Cli {
-    #[arg(short = 'd', long = "delay", default_value = "10", value_parser = parse_delays)]
+    #[arg(
+        short = 'd',
+        long = "delay",
+        default_value = "10",
+        value_delimiter = ',',
+        value_parser = clap::value_parser!(u64)
+    )]
     delay: Vec<u64>,
 
     #[arg(short = 'j', long = "jitter", default_value_t = 0)]
@@ -35,10 +42,21 @@ struct Cli {
     #[arg(short = 't', long = "times", default_value_t = -1, allow_hyphen_values = true)]
     times: i64,
 
-    #[arg(short = 'u', long = "until", conflicts_with = "while_criteria", value_parser = parse_criteria)]
+    #[arg(
+        short = 'u',
+        long = "until",
+        conflicts_with = "while_criteria",
+        value_delimiter = ',',
+        value_parser = parse_criterion
+    )]
     until: Option<Vec<Criterion>>,
 
-    #[arg(short = 'w', long = "while", value_parser = parse_criteria)]
+    #[arg(
+        short = 'w',
+        long = "while",
+        value_delimiter = ',',
+        value_parser = parse_criterion
+    )]
     while_criteria: Option<Vec<Criterion>>,
 
     #[arg(required = true)]
@@ -64,47 +82,29 @@ impl Criterion {
     }
 }
 
-fn parse_delays(s: &str) -> Result<Vec<u64>, String> {
-    let mut delays = Vec::new();
-    for part in s.split(',') {
-        let val = part
-            .parse::<u64>()
-            .map_err(|_| "Delay(s) must be bigger or equal to 0.".to_string())?;
-        delays.push(val);
-    }
-    if delays.is_empty() {
-        return Err("Delay(s) must be bigger or equal to 0.".to_string());
-    }
-    Ok(delays)
-}
-
-fn parse_criteria(s: &str) -> Result<Vec<Criterion>, String> {
-    let mut list = Vec::new();
-    for part in s.split(',') {
-        match part {
-            "success" | "true" => list.push(Criterion::Success),
-            "fail" | "false" => list.push(Criterion::Fail),
-            _ if part.contains('-') => {
-                let mut bounds = part.splitn(2, '-');
-                let r1 = bounds
-                    .next()
-                    .and_then(|v| v.parse::<i32>().ok())
-                    .ok_or_else(|| format!("Invalid range in criteria: '{part}'"))?;
-                let r2 = bounds
-                    .next()
-                    .and_then(|v| v.parse::<i32>().ok())
-                    .ok_or_else(|| format!("Invalid range in criteria: '{part}'"))?;
-                list.push(Criterion::Range(r1, r2));
-            }
-            _ => {
-                let code = part
-                    .parse::<i32>()
-                    .map_err(|_| format!("Invalid criteria: '{part}'"))?;
-                list.push(Criterion::Exact(code));
-            }
+fn parse_criterion(part: &str) -> Result<Criterion, String> {
+    match part {
+        "success" | "true" => Ok(Criterion::Success),
+        "fail" | "false" => Ok(Criterion::Fail),
+        _ if part.contains('-') => {
+            let mut bounds = part.splitn(2, '-');
+            let r1 = bounds
+                .next()
+                .and_then(|v| v.parse::<i32>().ok())
+                .ok_or_else(|| format!("Invalid range in criteria: '{part}'"))?;
+            let r2 = bounds
+                .next()
+                .and_then(|v| v.parse::<i32>().ok())
+                .ok_or_else(|| format!("Invalid range in criteria: '{part}'"))?;
+            Ok(Criterion::Range(r1, r2))
+        }
+        _ => {
+            let code = part
+                .parse::<i32>()
+                .map_err(|_| format!("Invalid criteria: '{part}'"))?;
+            Ok(Criterion::Exact(code))
         }
     }
-    Ok(list)
 }
 
 /// Spawns a signal listener that forwards SIGINT/SIGTERM to any active child PID
@@ -132,6 +132,40 @@ fn setup_signal_forwarding(active_pid: Arc<AtomicU32>, terminated: Arc<AtomicBoo
     }
 }
 
+enum StdinMsg {
+    Chunk(Vec<u8>),
+    Eof,
+    Err(io::Error),
+}
+
+/// Reads parent stdin in a detached thread so an idle or open stdin never blocks attempt
+/// completion when a child exits without consuming input.
+fn spawn_stdin_reader() -> Receiver<StdinMsg> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut stdin = io::stdin();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) => {
+                    let _ = tx.send(StdinMsg::Eof);
+                    break;
+                }
+                Ok(n) => {
+                    if tx.send(StdinMsg::Chunk(buf[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(StdinMsg::Err(e));
+                    break;
+                }
+            }
+        }
+    });
+    rx
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
@@ -157,7 +191,7 @@ fn main() -> ExitCode {
     // Retained across attempts because a pipe/stream stdin cannot be rewound on retry.
     let mut captured_stdin: Vec<u8> = Vec::new();
     let mut stdin_eof = false;
-    let mut stdin_handle = io::stdin();
+    let mut stdin_rx = spawn_stdin_reader();
 
     let mut remaining_times = cli.times;
     let mut delay_idx = 0;
@@ -185,47 +219,67 @@ fn main() -> ExitCode {
 
         let mut child_stdin = child.stdin.take().expect("Failed to open child stdin");
         let mut child_stdout = child.stdout.take().expect("Failed to open child stdout");
+        let child_done = Arc::new(AtomicBool::new(false));
+        let child_done_writer = Arc::clone(&child_done);
 
         // Concurrent read/write avoids OS pipe buffer deadlocks when child emits stdout while consuming stdin.
-        let stdin_result = thread::scope(|s| {
-            let writer_handle = s.spawn(|| -> io::Result<()> {
-                if !captured_stdin.is_empty() {
-                    if let Err(e) = child_stdin.write_all(&captured_stdin) {
+        let (stdin_result, returned_state) = thread::scope(|s| {
+            let writer_handle = s.spawn(
+                move || -> (io::Result<()>, Receiver<StdinMsg>, Vec<u8>, bool) {
+                    if !captured_stdin.is_empty()
+                        && let Err(e) = child_stdin.write_all(&captured_stdin)
+                    {
                         // Child exited early without reading all stdin; not a fatal I/O failure.
                         if e.kind() != io::ErrorKind::BrokenPipe {
-                            return Err(e);
+                            return (Err(e), stdin_rx, captured_stdin, stdin_eof);
                         }
-                        return Ok(());
+                        return (Ok(()), stdin_rx, captured_stdin, stdin_eof);
                     }
-                }
 
-                if !stdin_eof {
-                    let mut buf = [0u8; 64 * 1024];
-                    loop {
-                        let n = stdin_handle.read(&mut buf)?;
-                        if n == 0 {
-                            stdin_eof = true;
-                            break;
-                        }
-                        captured_stdin.extend_from_slice(&buf[..n]);
-                        if let Err(e) = child_stdin.write_all(&buf[..n]) {
-                            if e.kind() == io::ErrorKind::BrokenPipe {
+                    while !stdin_eof {
+                        match stdin_rx.recv_timeout(Duration::from_millis(25)) {
+                            Ok(StdinMsg::Chunk(chunk)) => {
+                                captured_stdin.extend_from_slice(&chunk);
+                                if let Err(e) = child_stdin.write_all(&chunk) {
+                                    if e.kind() == io::ErrorKind::BrokenPipe {
+                                        break;
+                                    }
+                                    return (Err(e), stdin_rx, captured_stdin, stdin_eof);
+                                }
+                            }
+                            Ok(StdinMsg::Eof) | Err(RecvTimeoutError::Disconnected) => {
+                                stdin_eof = true;
                                 break;
                             }
-                            return Err(e);
+                            Ok(StdinMsg::Err(e)) => {
+                                return (Err(e), stdin_rx, captured_stdin, stdin_eof);
+                            }
+                            Err(RecvTimeoutError::Timeout) => {
+                                if child_done_writer.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                            }
                         }
                     }
-                }
-                drop(child_stdin);
-                Ok(())
-            });
+                    drop(child_stdin);
+                    (Ok(()), stdin_rx, captured_stdin, stdin_eof)
+                },
+            );
 
             let mut captured_stdout = Vec::new();
             let read_res = child_stdout.read_to_end(&mut captured_stdout);
-            let write_res = writer_handle.join().unwrap();
+            child_done.store(true, Ordering::SeqCst);
+            let (write_res, rx, buf, eof) = writer_handle.join().unwrap();
 
-            read_res.and(write_res).map(|_| captured_stdout)
+            (
+                read_res.and(write_res).map(|_| captured_stdout),
+                (rx, buf, eof),
+            )
         });
+
+        stdin_rx = returned_state.0;
+        captured_stdin = returned_state.1;
+        stdin_eof = returned_state.2;
 
         let captured_stdout = match stdin_result {
             Ok(out) => out,
