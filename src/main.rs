@@ -18,37 +18,83 @@ use std::os::unix::process::ExitStatusExt;
     name = "retry",
     version,
     about = "Repeat command until a criteria is met, usually success.",
-    // Stop parsing flags at the first positional arg so child command flags pass through untouched.
+    after_help = "CRITERIA:\n  \
+        success, true   Exit code is 0 (default)\n  \
+        fail, false     Exit code is non-zero\n  \
+        N               Exit code equals N\n  \
+        N-M             Exit code is between N and M (inclusive)\n\n\
+        EXAMPLES:\n  \
+        retry curl -f http://localhost:8080/health\n  \
+        retry -d 1,2,4,8 -t 5 -- my-flaky-job\n  \
+        retry -u 0,2-4 -j 3 ./check-status.sh",
     trailing_var_arg = true,
     allow_hyphen_values = true
 )]
 struct Cli {
+    /// Seconds to delay between attempts (comma-separated list; last value repeats)
     #[arg(
         short = 'd',
         long = "delay",
+        value_name = "SECONDS",
         default_value = "10",
         value_delimiter = ','
     )]
     delay: Vec<u64>,
 
-    #[arg(short = 'j', long = "jitter", default_value_t = 0)]
+    /// Maximum random jitter in seconds added to each delay
+    #[arg(
+        short = 'j',
+        long = "jitter",
+        value_name = "SECONDS",
+        default_value_t = 0
+    )]
     jitter: u64,
 
-    #[arg(short = 'm', long = "message", conflicts_with = "quiet")]
+    /// Custom command name shown in retry status messages
+    #[arg(
+        short = 'm',
+        long = "message",
+        value_name = "MESSAGE",
+        conflicts_with = "quiet"
+    )]
     message: Option<String>,
 
+    /// Suppress retry status messages
     #[arg(short = 'q', long = "quiet")]
     quiet: bool,
 
-    #[arg(short = 't', long = "times", default_value_t = -1, allow_hyphen_values = true)]
+    /// Maximum number of attempts (-1 for infinite)
+    #[arg(
+        short = 't',
+        long = "times",
+        value_name = "COUNT",
+        default_value_t = -1,
+        allow_hyphen_values = true
+    )]
     times: i64,
 
-    #[arg(short = 'u', long = "until", conflicts_with = "while_criteria", value_delimiter = ',', value_parser = parse_criterion)]
+    /// Comma-separated exit criteria that stop retrying when matched
+    #[arg(
+        short = 'u',
+        long = "until",
+        value_name = "CRITERIA",
+        conflicts_with = "while_criteria",
+        value_delimiter = ',',
+        value_parser = parse_criterion
+    )]
     until: Option<Vec<Criterion>>,
 
-    #[arg(short = 'w', long = "while", value_delimiter = ',', value_parser = parse_criterion)]
+    /// Comma-separated exit criteria that continue retrying while matched
+    #[arg(
+        short = 'w',
+        long = "while",
+        value_name = "CRITERIA",
+        value_delimiter = ',',
+        value_parser = parse_criterion
+    )]
     while_criteria: Option<Vec<Criterion>>,
 
+    /// Command and arguments to execute
     #[arg(required = true)]
     command: Vec<String>,
 }

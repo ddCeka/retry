@@ -218,7 +218,9 @@ fn applies_jitter_to_delay() {
 
     Command::cargo_bin("retry")
         .unwrap()
-        .args(["-d", "0", "-j", "2", "-t", "3", "-q", "--", "sh", "-c", "exit 1"])
+        .args([
+            "-d", "0", "-j", "2", "-t", "3", "-q", "--", "sh", "-c", "exit 1",
+        ])
         .assert()
         .code(1);
 
@@ -292,4 +294,23 @@ fn interrupts_backoff_sleep_immediately_on_sigint() {
         sig_start.elapsed() < Duration::from_secs(2),
         "Expected SIGINT to abort the 30s backoff sleep immediately"
     );
+}
+
+#[test]
+fn help_flag_works_for_retry_and_passes_through_for_child() {
+    Command::cargo_bin("retry")
+        .unwrap()
+        .arg("--help")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Repeat command until a criteria is met",
+        ));
+
+    Command::cargo_bin("retry")
+        .unwrap()
+        .args(["-d", "0", "printf", "%s\\n", "--help"])
+        .assert()
+        .success()
+        .stdout("--help\n");
 }
