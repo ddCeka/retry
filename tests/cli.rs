@@ -193,3 +193,103 @@ fn forwards_sigint_to_child_and_aborts_retry() {
     }
     assert!(trapped.exists(), "Child did not receive forwarded SIGINT");
 }
+
+#[test]
+fn rejects_zero_or_invalid_negative_times_without_running_command() {
+    let dir = TempDir::new().unwrap();
+    let ran = dir.path().join("ran");
+    let script = format!("touch '{}'", ran.display());
+
+    for invalid in ["0", "-2"] {
+        Command::cargo_bin("retry")
+            .unwrap()
+            .args(["-d", "0", "-t", invalid, "--", "sh", "-c", &script])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("Times must be bigger than 0"));
+    }
+
+    assert!(!ran.exists(), "Command should not have been executed");
+}
+
+#[test]
+fn applies_jitter_to_delay() {
+    let start = Instant::now();
+
+    Command::cargo_bin("retry")
+        .unwrap()
+        .args(["-d", "0", "-j", "2", "-t", "3", "-q", "--", "sh", "-c", "exit 1"])
+        .assert()
+        .code(1);
+
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(20),
+        "Expected jitter to introduce a measurable delay, but finished in {elapsed:?}"
+    );
+}
+
+#[test]
+fn does_not_hang_when_parent_stdin_remains_open() {
+    let bin = assert_cmd::cargo::cargo_bin("retry");
+    let mut child = StdCommand::new(bin)
+        .args(["-d", "0", "-t", "2", "-q", "--", "sh", "-c", "echo done"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Deliberately keep `_open_stdin` alive without writing or closing it.
+    let _open_stdin = child.stdin.take().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "retry hung waiting on an idle open stdin pipe"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn interrupts_backoff_sleep_immediately_on_sigint() {
+    let dir = TempDir::new().unwrap();
+    let attempted = dir.path().join("attempted");
+    let script = format!("touch '{}'; exit 1", attempted.display());
+
+    let bin = assert_cmd::cargo::cargo_bin("retry");
+    let mut child = StdCommand::new(bin)
+        .args(["-d", "30", "-t", "5", "-q", "--", "sh", "-c", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !attempted.exists() {
+        assert!(Instant::now() < deadline, "First attempt never ran");
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    thread::sleep(Duration::from_millis(50));
+
+    let sig_start = Instant::now();
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGINT);
+    }
+
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(130));
+    assert!(
+        sig_start.elapsed() < Duration::from_secs(2),
+        "Expected SIGINT to abort the 30s backoff sleep immediately"
+    );
+}

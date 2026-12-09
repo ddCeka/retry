@@ -172,8 +172,8 @@ fn main() -> ExitCode {
     let matches = Cli::command().bin_name(&bin_name).get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
 
-    if cli.times < -1 {
-        eprintln!("{bin_name}: Times must be bigger or equal to -1.");
+    if cli.times < -1 || cli.times == 0 {
+        eprintln!("{bin_name}: Times must be bigger than 0, or -1 for infinite.");
         return ExitCode::FAILURE;
     }
 
@@ -198,11 +198,6 @@ fn main() -> ExitCode {
 
     let mut remaining_times = cli.times;
     let mut delay_idx = 0;
-
-    if cli.times < -1 || cli.times == 0 {
-        eprintln!("{bin_name}: Times must be bigger than 0, or -1 for infinite.");
-        return ExitCode::FAILURE;
-    }
 
     while remaining_times != 0 {
         if terminated.load(Ordering::SeqCst) {
@@ -361,10 +356,10 @@ fn main() -> ExitCode {
                 delay_idx += 1;
             }
 
-            let sleep_dur = Duration::from_secs(base_delay);
+            let mut sleep_dur = Duration::from_secs(base_delay);
             if cli.jitter > 0 {
                 let mut rng = rand::rng();
-                rng.random_range(Duration::ZERO..Duration::from_secs(cli.jitter));
+                sleep_dur += rng.random_range(Duration::ZERO..Duration::from_secs(cli.jitter));
             }
 
             if !sleep_dur.is_zero() {
