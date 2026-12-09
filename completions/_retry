@@ -1,0 +1,26 @@
+#compdef retry
+
+_retry() {
+    local -a criteria_values
+    criteria_values=(
+        'success:Exit code is 0'
+        'fail:Exit code is non-zero'
+        'true:Exit code is 0'
+        'false:Exit code is non-zero'
+    )
+
+    _arguments -S -s \
+        '(-d --delay)'{-d,--delay}'[Seconds to delay between attempts]:seconds:' \
+        '(-j --jitter)'{-j,--jitter}'[Maximum random jitter in seconds]:seconds:' \
+        '(-m --message -q --quiet)'{-m,--message}'[Custom command name shown in status messages]:message:' \
+        '(-q --quiet -m --message)'{-q,--quiet}'[Suppress retry status messages]' \
+        '(-t --times)'{-t,--times}'[Maximum number of attempts (-1 for infinite)]:count:' \
+        '(-u --until -w --while)'{-u,--until}'[Exit criteria that stop retrying when matched]:criteria:_values -s , "criterion" $criteria_values' \
+        '(-w --while -u --until)'{-w,--while}'[Exit criteria that continue retrying while matched]:criteria:_values -s , "criterion" $criteria_values' \
+        '(-h --help)'{-h,--help}'[Print help]' \
+        '(-V --version)'{-V,--version}'[Print version]' \
+        '(-)1:command: _command_names -e' \
+        '*::arguments: _normal'
+}
+
+_retry "$@"
