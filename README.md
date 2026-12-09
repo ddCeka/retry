@@ -1,6 +1,6 @@
 # retry
 
-A Rust port of Graham Leggett's (`minfrin`) `retry` utility. `retry` executes a command repeatedly until a stop condition is met by default, when the command exits with status `0`.
+A Rust port of Graham Leggett's (`minfrin`) [`retry`](https://github.com/minfrin/retry) utility. `retry` executes a command repeatedly until a stop condition is met—by default, when the command exits with status `0`.
 
 ## Features
 
@@ -27,6 +27,33 @@ cargo build --release
 
 The compiled binary will be located at `target/release/retry`.
 
+### Shell Completions
+
+Static completion scripts are provided in `completions/`:
+
+- **Bash:**
+  ```bash
+  mkdir -p ~/.local/share/bash-completion/completions
+  cp completions/retry.bash ~/.local/share/bash-completion/completions/retry
+  ```
+- **Zsh** (ensure the target directory is in your `$fpath`):
+  ```bash
+  mkdir -p ~/.zfunc
+  cp completions/_retry ~/.zfunc/_retry
+  ```
+- **Fish:**
+  ```bash
+  mkdir -p ~/.config/fish/completions
+  cp completions/retry.fish ~/.config/fish/completions/retry.fish
+  ```
+
+### Man Page
+
+```bash
+sudo mkdir -p /usr/local/share/man/man1
+sudo cp man/retry.1 /usr/local/share/man/man1/retry.1
+```
+
 ## Usage
 
 ```text
@@ -43,7 +70,7 @@ Flags appearing after `<COMMAND>` (or after `--`) are passed directly to the chi
 | `-j <SECONDS>` | `--jitter <SECONDS>` | `0` | Maximum random seconds (with sub-second precision) added to each backoff delay. |
 | `-m <MESSAGE>` | `--message <MESSAGE>` | Command name | Custom label displayed in backoff and failure messages. Conflicts with `--quiet`. |
 | `-q` | `--quiet` | `false` | Suppress `retry` backoff and exit-status diagnostic messages. Child `stderr` is still emitted. |
-| `-t <COUNT>` | `--times <COUNT>` | `-1` | Total number of attempts to run the command. Use `-1` to retry indefinitely. |
+| `-t <COUNT>` | `--times <COUNT>` | `-1` | Total number of attempts to run the command (`>= 1`, or `-1` to retry indefinitely; `0` is invalid). |
 | `-u <CRITERIA>` | `--until <CRITERIA>` | `success` | Keep retrying **until** any comma-separated criterion matches. Conflicts with `--while`. |
 | `-w <CRITERIA>` | `--while <CRITERIA>` | None | Keep retrying **while** any comma-separated criterion matches. Conflicts with `--until`. |
 | `-h` | `--help` | — | Print help information. |
@@ -64,7 +91,7 @@ Criteria accept a comma-separated list of keywords, integers, or inclusive integ
 - **Retries Exhausted (`--times` reached):** Exits with the final attempt's exit status code after routing its `stdout` to `stderr`.
 - **Child Killed by Signal (Unix):** Exits with `128 + <SIGNAL_NUMBER>` (e.g., `130` for `SIGINT`, `143` for `SIGTERM`).
 - **Interrupted by Signal:** If `retry` receives `SIGINT` or `SIGTERM` during a backoff sleep or trapped child exit, it aborts immediately and returns `130` (or the child's exit code).
-- **Startup / Internal Error:** Returns `1` on invalid CLI arguments or spawn failures, and `71` (`EX_OSERR`) if a child terminates without an exit code or Unix signal.
+- **Startup / Internal Error:** Returns `1` on invalid CLI arguments (such as `-t 0`) or spawn failures, and `71` (`EX_OSERR`) if a child terminates without an exit code or Unix signal.
 
 ## Examples
 
