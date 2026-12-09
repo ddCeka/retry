@@ -30,7 +30,7 @@ Custom label displayed in backoff and failure messages instead of \fICOMMAND\fR.
 Suppress status, backoff, and give-up messages printed by \fBretry\fR. Output emitted by \fICOMMAND\fR itself is unaffected. Incompatible with \fB\-\-message\fR.
 .TP
 \fB\-t\fR, \fB\-\-times\fR \fICOUNT\fR
-Total number of times to attempt \fICOMMAND\fR. Use \fB\-1\fR to retry indefinitely. Defaults to \fB\-1\fR.
+Total number of times to attempt \fICOMMAND\fR. Must be \fB1\fR or greater, or \fB\-1\fR to retry indefinitely (\fB0\fR is invalid). Defaults to \fB\-1\fR.
 .TP
 \fB\-u\fR, \fB\-\-until\fR \fICRITERIA\fR[,\fICRITERIA\fR...]
 Stop retrying when the command exit status matches any listed criterion. Incompatible with \fB\-\-while\fR. Defaults to \fBsuccess\fR.
@@ -104,6 +104,10 @@ Replay piped standard input across retries:
 cat payload.json | retry -t 3 -d 2 curl -f -X POST -d @- https://api.example.com/events
 .fi
 .RE
+.SH FILES
+.TP
+\fIcompletions/retry.bash\fR, \fIcompletions/_retry\fR, \fIcompletions/retry.fish\fR
+Shell completion definitions for Bash, Zsh, and Fish.
 .SH SEE ALSO
 .BR timeout (1),
 .BR xargs (1)
