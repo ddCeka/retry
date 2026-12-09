@@ -1,5 +1,5 @@
 use clap::{CommandFactory, FromArgMatches, Parser};
-use rand::Rng;
+use rand::RngExt;
 use std::env;
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -199,6 +199,11 @@ fn main() -> ExitCode {
     let mut remaining_times = cli.times;
     let mut delay_idx = 0;
 
+    if cli.times < -1 || cli.times == 0 {
+        eprintln!("{bin_name}: Times must be bigger than 0, or -1 for infinite.");
+        return ExitCode::FAILURE;
+    }
+
     while remaining_times != 0 {
         if terminated.load(Ordering::SeqCst) {
             return ExitCode::from(130);
@@ -219,6 +224,12 @@ fn main() -> ExitCode {
         };
 
         active_pid.store(child.id(), Ordering::SeqCst);
+        if terminated.load(Ordering::SeqCst) {
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(child.id() as libc::pid_t, libc::SIGINT);
+            }
+        }
 
         let mut child_stdin = child.stdin.take().expect("Failed to open child stdin");
         let mut child_stdout = child.stdout.take().expect("Failed to open child stdout");
@@ -350,12 +361,10 @@ fn main() -> ExitCode {
                 delay_idx += 1;
             }
 
-            let mut sleep_dur = Duration::from_secs(base_delay);
+            let sleep_dur = Duration::from_secs(base_delay);
             if cli.jitter > 0 {
-                let mut rng = rand::thread_rng();
-                let jitter_secs = rng.gen_range(0..cli.jitter);
-                let jitter_nanos = rng.gen_range(0..1_000_000_000);
-                sleep_dur += Duration::new(jitter_secs, jitter_nanos);
+                let mut rng = rand::rng();
+                rng.random_range(Duration::ZERO..Duration::from_secs(cli.jitter));
             }
 
             if !sleep_dur.is_zero() {
